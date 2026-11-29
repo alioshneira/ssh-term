@@ -9,7 +9,8 @@ import {
   Download,
   Upload,
   Trash2,
-  AlertTriangle
+  AlertTriangle,
+  FolderPlus
 } from 'lucide-react';
 
 function formatBytes(bytes) {
@@ -28,6 +29,8 @@ export default function SftpModal({ isOpen, onClose, server, authFetch, isAdmin 
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
   const [isDragging, setIsDragging] = useState(false);
+  const [showMkdir, setShowMkdir] = useState(false);
+  const [newDirName, setNewDirName] = useState('');
 
   const loadDir = async (targetPath = '.') => {
     if (!server?.id) return;
@@ -209,22 +212,97 @@ export default function SftpModal({ isOpen, onClose, server, authFetch, isAdmin 
             </button>
 
             {isAdmin && (
-              <label className="btn btn-primary" style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}>
-                <Upload size={14} />
-                <span>{uploading ? 'Subiendo...' : 'Subir Archivo'}</span>
-                <input
-                  type="file"
-                  style={{ display: 'none' }}
-                  disabled={uploading}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) uploadFileObject(f);
-                    e.target.value = '';
+              <>
+                <button
+                  type="button"
+                  className={`btn ${showMkdir ? 'btn-primary' : ''}`}
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() => {
+                    setShowMkdir(prev => !prev);
+                    setNewDirName('');
                   }}
-                />
-              </label>
+                  title="Crear nuevo directorio"
+                >
+                  <FolderPlus size={14} />
+                  <span>Nueva Carpeta</span>
+                </button>
+
+                <label className="btn btn-primary" style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                  <Upload size={14} />
+                  <span>{uploading ? 'Subiendo...' : 'Subir Archivo'}</span>
+                  <input
+                    type="file"
+                    style={{ display: 'none' }}
+                    disabled={uploading}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) uploadFileObject(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </>
             )}
           </div>
+
+          {isAdmin && showMkdir && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const name = newDirName.trim();
+                if (!name || name.includes('/') || name === '..' || name === '.') {
+                  setError('Nombre de directorio inválido');
+                  return;
+                }
+                setError('');
+                try {
+                  const remotePath = joinPath(currentPath, name);
+                  const res = await authFetch(`/api/servers/${server.id}/sftp/mkdir`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ remotePath })
+                  });
+                  const data = await res.json();
+                  if (!res.ok) {
+                    setError(data.error || 'Error creando directorio');
+                  } else {
+                    setShowMkdir(false);
+                    setNewDirName('');
+                    await loadDir(currentPath);
+                  }
+                } catch (err) {
+                  setError(`Error creando directorio: ${err.message}`);
+                }
+              }}
+              style={{
+                display: 'flex',
+                gap: '8px',
+                alignItems: 'center',
+                marginBottom: '12px',
+                padding: '8px 10px',
+                background: 'var(--bg-primary)',
+                borderRadius: '6px',
+                border: '1px solid var(--border-color)'
+              }}
+            >
+              <FolderPlus size={15} color="var(--accent-blue)" />
+              <input
+                type="text"
+                className="form-input"
+                style={{ fontSize: '12px', padding: '4px 8px' }}
+                placeholder="Nombre de la nueva carpeta..."
+                autoFocus
+                value={newDirName}
+                onChange={(e) => setNewDirName(e.target.value)}
+              />
+              <button type="submit" className="btn btn-success" style={{ padding: '4px 10px', fontSize: '12px' }}>
+                Crear
+              </button>
+              <button type="button" className="btn" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setShowMkdir(false)}>
+                Cancelar
+              </button>
+            </form>
+          )}
 
           {isDragging && (
             <div style={{

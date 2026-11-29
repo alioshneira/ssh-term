@@ -631,6 +631,54 @@ app.delete('/api/servers/:id/sftp/rm', authMiddleware, rbac.requireAdmin, async 
   }
 });
 
+app.post('/api/servers/:id/sftp/mkdir', authMiddleware, rbac.requireAdmin, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const { remotePath } = req.body;
+  if (!remotePath) return res.status(400).json({ error: 'Ruta del directorio requerida' });
+
+  let conn = null;
+  let jump = null;
+  try {
+    const opened = await sshExec.openSshConnection(serverId);
+    conn = opened.client;
+    jump = opened.jumpClient;
+
+    conn.sftp((err, sftp) => {
+      if (err) {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        return res.status(500).json({ error: err.message });
+      }
+
+      sftp.mkdir(remotePath, (mErr) => {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        if (mErr) return res.status(400).json({ error: mErr.message });
+
+        storage.appendAuditLog({
+          username: req.user.username,
+          userDisplayName: req.user.displayName,
+          serverId,
+          serverName: opened.secretServer.name,
+          serverHost: opened.secretServer.host,
+          clientIp: req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1',
+          status: 'success',
+          details: `SFTP crear directorio: ${remotePath}`
+        });
+        res.json({ success: true });
+      });
+    });
+  } catch (err) {
+    if (conn) try { conn.end(); } catch {}
+    if (jump) try { jump.end(); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ----------------------------------------------------
 // DESCARGA DE GRABACIÓN DE SESIÓN (.cast)
 // ----------------------------------------------------
