@@ -217,11 +217,12 @@ export default function ServerSidebar({
         </div>
 
         <button
-          className="btn btn-success"
-          style={{ padding: '3px 10px', fontSize: '12px' }}
+          className="btn btn-success btn-icon"
+          style={{ padding: '5px 8px' }}
           onClick={() => onConnect(server)}
+          title="Conectar por SSH"
         >
-          <Play size={12} /> Conectar
+          <Play size={13} />
         </button>
       </div>
     </div>
