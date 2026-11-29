@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { SearchAddon } from '@xterm/addon-search';
 import {
   RotateCcw,
   PowerOff,
@@ -9,7 +10,12 @@ import {
   ZoomIn,
   ZoomOut,
   Palette,
-  Maximize2
+  Maximize2,
+  Search,
+  Zap,
+  ChevronUp,
+  ChevronDown,
+  X
 } from 'lucide-react';
 
 const THEMES = {
@@ -103,24 +109,38 @@ const THEMES = {
   }
 };
 
+const QUICK_SNIPPETS = [
+  { label: 'docker ps', cmd: 'docker ps -a\n' },
+  { label: 'docker stats', cmd: 'docker stats --no-stream\n' },
+  { label: 'df -h', cmd: 'df -h\n' },
+  { label: 'free -m', cmd: 'free -m\n' },
+  { label: 'uptime', cmd: 'uptime\n' }
+];
+
 export default function TerminalView({ session, onStatusChange, isActive }) {
   const containerRef = useRef(null);
   const termRef = useRef(null);
   const fitAddonRef = useRef(null);
+  const searchAddonRef = useRef(null);
   const wsRef = useRef(null);
 
   const [fontSize, setFontSize] = useState(14);
   const [currentTheme, setCurrentTheme] = useState('oneDark');
   const [status, setStatus] = useState('connecting');
   const [statusMessage, setStatusMessage] = useState('Iniciando...');
+  const [hostKeyMismatch, setHostKeyMismatch] = useState(null);
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showSnippets, setShowSnippets] = useState(false);
 
-  const connectSSH = () => {
+  const connectSSH = (trustChangedHostKey = false) => {
     if (wsRef.current) {
       try {
         wsRef.current.close();
       } catch (e) {}
     }
 
+    setHostKeyMismatch(null);
     setStatus('connecting');
     setStatusMessage('Conectando con el servidor...');
     onStatusChange?.(session.id, 'connecting');
@@ -148,6 +168,8 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
         password: session.serverConfig.password,
         privateKey: session.serverConfig.privateKey,
         passphrase: session.serverConfig.passphrase,
+        trustChangedHostKey: Boolean(trustChangedHostKey),
+        dockerContainer: session.dockerContainer || null,
         cols,
         rows,
         term: 'xterm-256color'
@@ -161,6 +183,17 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
 
         if (msg.type === 'data') {
           term?.write(msg.data);
+        } else if (msg.type === 'host_key_info') {
+          term?.writeln(`\r\n\x1b[33m[HOST KEY] Nueva clave registrada (TOFU) para ${msg.host}:${msg.port}: ${msg.fingerprint}\x1b[0m`);
+        } else if (msg.type === 'host_key_mismatch') {
+          setHostKeyMismatch(msg);
+          setStatus('error');
+          setStatusMessage('¡Advertencia: La clave del host SSH ha cambiado!');
+          onStatusChange?.(session.id, 'error');
+          term?.writeln(
+            `\r\n\x1b[31;1m[ALERTA DE SEGURIDAD] ¡La clave del host ${msg.host}:${msg.port} ha cambiado!\x1b[0m\r\n` +
+            `\x1b[31mEsperada: ${msg.expectedFingerprint}\r\nRecibida: ${msg.receivedFingerprint}\x1b[0m\r\n`
+          );
         } else if (msg.type === 'status') {
           setStatus(msg.status);
           setStatusMessage(msg.message || msg.status);
@@ -210,15 +243,18 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
 
     const fitAddon = new FitAddon();
     const webLinksAddon = new WebLinksAddon();
+    const searchAddon = new SearchAddon();
 
     term.loadAddon(fitAddon);
     term.loadAddon(webLinksAddon);
+    term.loadAddon(searchAddon);
 
     term.open(containerRef.current);
     fitAddon.fit();
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
+    searchAddonRef.current = searchAddon;
 
     term.onData((data) => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -310,6 +346,11 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
           <span>
             {session.serverConfig.username}@{session.serverConfig.host}:{session.serverConfig.port || 22}
           </span>
+          {session.dockerContainer && (
+            <span className="server-group-pill" style={{ marginLeft: '6px' }}>
+              🐳 {session.dockerContainer.name}
+            </span>
+          )}
         </div>
 
         <div className="terminal-controls">
@@ -342,12 +383,28 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
             <ZoomIn size={14} />
           </button>
 
+          <button
+            className={`btn btn-icon ${showSearch ? 'btn-primary' : ''}`}
+            onClick={() => setShowSearch(prev => !prev)}
+            title="Buscar en terminal"
+          >
+            <Search size={14} />
+          </button>
+
+          <button
+            className={`btn btn-icon ${showSnippets ? 'btn-primary' : ''}`}
+            onClick={() => setShowSnippets(prev => !prev)}
+            title="Comandos rápidos (Snippets)"
+          >
+            <Zap size={14} />
+          </button>
+
           <button className="btn btn-icon" onClick={handleClear} title="Limpiar pantalla">
             <Trash2 size={14} />
           </button>
 
           {status !== 'connected' ? (
-            <button className="btn btn-success" style={{ padding: '3px 8px', fontSize: '11px' }} onClick={connectSSH} title="Reconectar">
+            <button className="btn btn-success" style={{ padding: '3px 8px', fontSize: '11px' }} onClick={() => connectSSH(false)} title="Reconectar">
               <RotateCcw size={13} /> Reconectar
             </button>
           ) : (
@@ -361,6 +418,105 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
           </button>
         </div>
       </div>
+
+      {showSearch && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+          padding: '6px 12px',
+          background: 'var(--bg-secondary)',
+          borderBottom: '1px solid var(--border-color)'
+        }}>
+          <Search size={13} color="var(--text-muted)" />
+          <input
+            type="text"
+            className="form-input"
+            style={{ maxWidth: '240px', padding: '3px 8px', fontSize: '12px' }}
+            placeholder="Buscar texto en terminal..."
+            autoFocus
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (e.target.value) searchAddonRef.current?.findNext(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.shiftKey
+                  ? searchAddonRef.current?.findPrevious(searchQuery)
+                  : searchAddonRef.current?.findNext(searchQuery);
+              } else if (e.key === 'Escape') {
+                setShowSearch(false);
+              }
+            }}
+          />
+          <button className="btn btn-icon" onClick={() => searchAddonRef.current?.findPrevious(searchQuery)} title="Anterior">
+            <ChevronUp size={13} />
+          </button>
+          <button className="btn btn-icon" onClick={() => searchAddonRef.current?.findNext(searchQuery)} title="Siguiente">
+            <ChevronDown size={13} />
+          </button>
+          <button className="btn btn-icon" onClick={() => setShowSearch(false)} title="Cerrar búsqueda">
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {showSnippets && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '6px',
+          padding: '6px 12px',
+          background: 'var(--bg-secondary)',
+          borderBottom: '1px solid var(--border-color)',
+          overflowX: 'auto'
+        }}>
+          <span style={{ fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>Snippets:</span>
+          {QUICK_SNIPPETS.map(sn => (
+            <button
+              key={sn.label}
+              className="tag-filter-btn"
+              onClick={() => {
+                if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                  wsRef.current.send(JSON.stringify({ type: 'data', data: sn.cmd }));
+                  termRef.current?.focus();
+                }
+              }}
+            >
+              {sn.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {hostKeyMismatch && (
+        <div style={{
+          background: 'rgba(239, 68, 68, 0.15)',
+          borderBottom: '1px solid rgba(239, 68, 68, 0.4)',
+          padding: '8px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          fontSize: '12px',
+          color: '#fca5a5'
+        }}>
+          <div>
+            <strong>⚠️ Clave de host cambiada ({hostKeyMismatch.host}:{hostKeyMismatch.port}):</strong>{' '}
+            Esperada <code>{hostKeyMismatch.expectedFingerprint}</code> — Recibida <code>{hostKeyMismatch.receivedFingerprint}</code>
+          </div>
+          {hostKeyMismatch.canOverride && (
+            <button
+              className="btn btn-danger"
+              style={{ padding: '4px 10px', fontSize: '11px', whiteSpace: 'nowrap' }}
+              onClick={() => connectSSH(true)}
+            >
+              Confiar en nueva clave y reconectar
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="terminal-container" ref={containerRef} />
     </div>

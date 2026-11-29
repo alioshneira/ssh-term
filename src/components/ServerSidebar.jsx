@@ -16,25 +16,45 @@ import {
   Lock,
   Tag,
   Layers,
-  List
+  List,
+  Box,
+  HardDrive,
+  Activity
 } from 'lucide-react';
 
 export default function ServerSidebar({
   isOpen,
+  isAdmin = false,
   onToggle,
   servers,
   keys = [],
+  authFetch,
   onConnect,
   onAddNew,
   onEdit,
   onDuplicate,
   onDelete,
-  onOpenKeyVault
+  onOpenKeyVault,
+  onOpenDocker,
+  onOpenSftp
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTag, setSelectedTag] = useState(null);
   const [viewMode, setViewMode] = useState('grouped'); // 'grouped' | 'flat'
   const [collapsedGroups, setCollapsedGroups] = useState({});
+  const [pingStatus, setPingStatus] = useState({}); // { [serverId]: { loading, online, latencyMs } }
+
+  const handlePingServer = async (serverId) => {
+    if (!authFetch) return;
+    setPingStatus(prev => ({ ...prev, [serverId]: { loading: true } }));
+    try {
+      const res = await authFetch(`/api/servers/${serverId}/ping`);
+      const data = await res.json();
+      setPingStatus(prev => ({ ...prev, [serverId]: { loading: false, ...data } }));
+    } catch {
+      setPingStatus(prev => ({ ...prev, [serverId]: { loading: false, online: false } }));
+    }
+  };
 
   // Extraer todos los tags únicos disponibles
   const allTags = Array.from(
@@ -134,33 +154,66 @@ export default function ServerSidebar({
         </div>
       )}
 
+      {pingStatus[server.id] && !pingStatus[server.id].loading && (
+        <div style={{ fontSize: '10px', color: pingStatus[server.id].online ? 'var(--accent-color)' : 'var(--danger-color)' }}>
+          {pingStatus[server.id].online
+            ? `● Online (${pingStatus[server.id].latencyMs} ms)`
+            : `● Inalcanzable (${pingStatus[server.id].error || 'Offline'})`}
+        </div>
+      )}
+
       <div className="server-card-actions">
         <div style={{ display: 'flex', gap: '4px' }}>
           <button
             className="btn btn-icon"
-            onClick={() => onDuplicate(server.id)}
-            title="Duplicar conexión"
+            onClick={() => handlePingServer(server.id)}
+            title="Comprobar estado TCP (Ping)"
           >
-            <Copy size={13} color="var(--accent-blue)" />
+            <Activity size={13} color={pingStatus[server.id]?.online ? 'var(--accent-color)' : 'var(--text-muted)'} />
           </button>
           <button
             className="btn btn-icon"
-            onClick={() => onEdit(server)}
-            title="Editar servidor"
+            onClick={() => onOpenDocker?.(server)}
+            title="Contenedores Docker del servidor"
           >
-            <Edit2 size={13} />
+            <Box size={13} color="#38bdf8" />
           </button>
           <button
             className="btn btn-icon"
-            onClick={() => {
-              if (confirm(`¿Eliminar ${server.name}?`)) {
-                onDelete(server.id);
-              }
-            }}
-            title="Eliminar servidor"
+            onClick={() => onOpenSftp?.(server)}
+            title="Explorador de archivos SFTP"
           >
-            <Trash2 size={13} />
+            <HardDrive size={13} color="var(--accent-color)" />
           </button>
+          {isAdmin && (
+            <>
+              <button
+                className="btn btn-icon"
+                onClick={() => onDuplicate(server.id)}
+                title="Duplicar conexión"
+              >
+                <Copy size={13} color="var(--accent-blue)" />
+              </button>
+              <button
+                className="btn btn-icon"
+                onClick={() => onEdit(server)}
+                title="Editar servidor"
+              >
+                <Edit2 size={13} />
+              </button>
+              <button
+                className="btn btn-icon"
+                onClick={() => {
+                  if (confirm(`¿Eliminar ${server.name}?`)) {
+                    onDelete(server.id);
+                  }
+                }}
+                title="Eliminar servidor"
+              >
+                <Trash2 size={13} />
+              </button>
+            </>
+          )}
         </div>
 
         <button
@@ -183,12 +236,16 @@ export default function ServerSidebar({
           <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>({servers.length})</span>
         </div>
         <div style={{ display: 'flex', gap: '4px' }}>
-          <button className="btn btn-icon" onClick={onOpenKeyVault} title="Gestor de Llaves SSH (Key Vault)">
-            <Key size={15} color="var(--accent-purple)" />
-          </button>
-          <button className="btn btn-icon" onClick={() => onAddNew()} title="Agregar servidor">
-            <Plus size={16} />
-          </button>
+          {isAdmin && (
+            <>
+              <button className="btn btn-icon" onClick={onOpenKeyVault} title="Gestor de Llaves SSH (Key Vault)">
+                <Key size={15} color="var(--accent-purple)" />
+              </button>
+              <button className="btn btn-icon" onClick={() => onAddNew()} title="Agregar servidor">
+                <Plus size={16} />
+              </button>
+            </>
+          )}
           <button className="btn btn-icon" onClick={onToggle} title="Ocultar barra lateral">
             <ChevronLeft size={16} />
           </button>
@@ -263,14 +320,16 @@ export default function ServerSidebar({
           <div style={{ textAlign: 'center', padding: '32px 12px', color: 'var(--text-muted)', fontSize: '13px' }}>
             {servers.length === 0 ? (
               <>
-                <p>No tienes servidores guardados.</p>
-                <button
-                  className="btn btn-primary"
-                  style={{ marginTop: '12px', fontSize: '12px' }}
-                  onClick={() => onAddNew()}
-                >
-                  <Plus size={14} /> Agregar Servidor
-                </button>
+                <p>{isAdmin ? 'No tienes servidores guardados.' : 'No tienes servidores asignados aún. Contacta al administrador.'}</p>
+                {isAdmin && (
+                  <button
+                    className="btn btn-primary"
+                    style={{ marginTop: '12px', fontSize: '12px' }}
+                    onClick={() => onAddNew()}
+                  >
+                    <Plus size={14} /> Agregar Servidor
+                  </button>
+                )}
               </>
             ) : (
               <p>No hay servidores que coincidan con el filtro.</p>
@@ -302,16 +361,18 @@ export default function ServerSidebar({
                     <span className="server-group-count">{groupServers.length}</span>
                   </div>
 
-                  <button
-                    className="btn btn-icon btn-add-in-group"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onAddNew(groupName);
-                    }}
-                    title={`Agregar nuevo servidor en el grupo '${groupName}'`}
-                  >
-                    <Plus size={13} />
-                  </button>
+                  {isAdmin && (
+                    <button
+                      className="btn btn-icon btn-add-in-group"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onAddNew(groupName);
+                      }}
+                      title={`Agregar nuevo servidor en el grupo '${groupName}'`}
+                    >
+                      <Plus size={13} />
+                    </button>
+                  )}
                 </div>
 
                 {!isCollapsed && (

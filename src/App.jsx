@@ -11,7 +11,8 @@ import {
   Shield,
   History,
   AlertTriangle,
-  Play
+  Play,
+  Columns2
 } from 'lucide-react';
 import TerminalView from './components/TerminalView';
 import ServerSidebar from './components/ServerSidebar';
@@ -21,6 +22,8 @@ import KeyVaultModal from './components/KeyVaultModal';
 import LoginModal from './components/LoginModal';
 import AdminPanelModal from './components/AdminPanelModal';
 import UserHistoryModal from './components/UserHistoryModal';
+import DockerModal from './components/DockerModal';
+import SftpModal from './components/SftpModal';
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem('ssh_term_token'));
@@ -35,6 +38,7 @@ export default function App() {
 
   const [sessions, setSessions] = useState([]);
   const [activeSessionId, setActiveSessionId] = useState(null);
+  const [splitView, setSplitView] = useState(false);
   const [servers, setServers] = useState([]);
   const [keys, setKeys] = useState([]);
   const [pendingUsersCount, setPendingUsersCount] = useState(0);
@@ -46,6 +50,8 @@ export default function App() {
   const [isKeyVaultOpen, setIsKeyVaultOpen] = useState(false);
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [dockerTargetServer, setDockerTargetServer] = useState(null);
+  const [sftpTargetServer, setSftpTargetServer] = useState(null);
 
   // Helper para peticiones con autorización JWT
   const authFetch = async (url, options = {}) => {
@@ -102,10 +108,13 @@ export default function App() {
   useEffect(() => {
     if (token) {
       fetchServers();
-      fetchKeys();
       checkAuthMe();
+      const userIsAdmin = currentUser?.isGlobalAdmin || currentUser?.role === 'global_admin' || currentUser?.role === 'admin';
+      if (userIsAdmin) {
+        fetchKeys();
+      }
     }
-  }, [token]);
+  }, [token, currentUser?.role, currentUser?.isGlobalAdmin]);
 
   const handleLoginSuccess = (newToken, user, initialPendingCount = 0) => {
     localStorage.setItem('ssh_term_token', newToken);
@@ -115,7 +124,15 @@ export default function App() {
     setPendingUsersCount(initialPendingCount);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      if (token) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      }
+    } catch {}
     localStorage.removeItem('ssh_term_token');
     localStorage.removeItem('ssh_term_user');
     setToken(null);
@@ -124,12 +141,14 @@ export default function App() {
     setActiveSessionId(null);
   };
 
-  // Iniciar una nueva sesión SSH en una pestaña
-  const startSession = (serverConfig, saveToServerList = false) => {
+  // Iniciar una nueva sesión SSH (o shell de contenedor Docker) en una pestaña
+  const startSession = (serverConfig, saveToServerList = false, dockerContainer = null) => {
+    const baseTitle = serverConfig.name || `${serverConfig.username}@${serverConfig.host}`;
     const newSession = {
       id: `session-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-      title: serverConfig.name || `${serverConfig.username}@${serverConfig.host}`,
+      title: dockerContainer ? `🐳 ${dockerContainer.name} @ ${baseTitle}` : baseTitle,
       serverConfig,
+      dockerContainer,
       status: 'connecting'
     };
 
@@ -295,33 +314,39 @@ export default function App() {
             </div>
           ))}
 
-          <button
-            className="new-tab-btn"
-            onClick={() => setIsQuickConnectOpen(true)}
-            title="Nueva conexión SSH"
-          >
-            <Plus size={16} />
-          </button>
+          {isAdmin && (
+            <button
+              className="new-tab-btn"
+              onClick={() => setIsQuickConnectOpen(true)}
+              title="Nueva conexión SSH"
+            >
+              <Plus size={16} />
+            </button>
+          )}
         </div>
 
         <div className="top-actions">
-          <button
-            className="btn btn-primary"
-            onClick={() => setIsQuickConnectOpen(true)}
-            title="Conexión SSH inmediata"
-          >
-            <Zap size={14} />
-            <span>Conectar</span>
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                className="btn btn-primary"
+                onClick={() => setIsQuickConnectOpen(true)}
+                title="Conexión SSH inmediata"
+              >
+                <Zap size={14} />
+                <span>Conectar</span>
+              </button>
 
-          <button
-            className="btn"
-            onClick={() => setIsKeyVaultOpen(true)}
-            title="Gestor de Llaves SSH compartidas"
-          >
-            <Key size={14} color="var(--accent-purple)" />
-            <span>Llaves ({keys.length})</span>
-          </button>
+              <button
+                className="btn"
+                onClick={() => setIsKeyVaultOpen(true)}
+                title="Gestor de Llaves SSH compartidas"
+              >
+                <Key size={14} color="var(--accent-purple)" />
+                <span>Llaves ({keys.length})</span>
+              </button>
+            </>
+          )}
 
           <button
             className="btn"
@@ -347,6 +372,17 @@ export default function App() {
                   {pendingUsersCount}
                 </span>
               )}
+            </button>
+          )}
+
+          {sessions.length >= 2 && (
+            <button
+              className={`btn ${splitView ? 'btn-primary' : ''}`}
+              onClick={() => setSplitView(prev => !prev)}
+              title="Vista dividida (2 terminales en paralelo)"
+            >
+              <Columns2 size={14} />
+              <span>Dividir</span>
             </button>
           )}
 
@@ -382,15 +418,19 @@ export default function App() {
       <div className="workspace-body">
         <ServerSidebar
           isOpen={isSidebarOpen}
+          isAdmin={isAdmin}
           onToggle={() => setIsSidebarOpen(false)}
           servers={servers}
           keys={keys}
+          authFetch={authFetch}
           onConnect={startSession}
           onAddNew={handleAddNewServer}
           onEdit={handleEditServer}
           onDuplicate={handleDuplicateServer}
           onDelete={handleDeleteServer}
           onOpenKeyVault={() => setIsKeyVaultOpen(true)}
+          onOpenDocker={(srv) => setDockerTargetServer(srv)}
+          onOpenSftp={(srv) => setSftpTargetServer(srv)}
         />
 
         {sessions.length === 0 ? (
@@ -405,29 +445,31 @@ export default function App() {
                 Protegido con <strong>control de acceso RBAC</strong>, <strong>aprobación LDAP</strong> y <strong>cifrado en reposo AES-256-GCM</strong>.
               </p>
 
-              <div className="empty-quick-actions">
-                <button
-                  className="btn btn-primary"
-                  style={{ padding: '8px 16px', fontSize: '14px' }}
-                  onClick={() => setIsQuickConnectOpen(true)}
-                >
-                  <Zap size={16} /> Conexión Rápida
-                </button>
-                <button
-                  className="btn"
-                  style={{ padding: '8px 16px', fontSize: '14px' }}
-                  onClick={handleAddNewServer}
-                >
-                  <Plus size={16} /> Guardar Servidor
-                </button>
-                <button
-                  className="btn"
-                  style={{ padding: '8px 16px', fontSize: '14px' }}
-                  onClick={() => setIsKeyVaultOpen(true)}
-                >
-                  <Key size={16} color="var(--accent-purple)" /> Key Vault
-                </button>
-              </div>
+              {isAdmin && (
+                <div className="empty-quick-actions">
+                  <button
+                    className="btn btn-primary"
+                    style={{ padding: '8px 16px', fontSize: '14px' }}
+                    onClick={() => setIsQuickConnectOpen(true)}
+                  >
+                    <Zap size={16} /> Conexión Rápida
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: '8px 16px', fontSize: '14px' }}
+                    onClick={handleAddNewServer}
+                  >
+                    <Plus size={16} /> Guardar Servidor
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: '8px 16px', fontSize: '14px' }}
+                    onClick={() => setIsKeyVaultOpen(true)}
+                  >
+                    <Key size={16} color="var(--accent-purple)" /> Key Vault
+                  </button>
+                </div>
+              )}
 
               {servers.length > 0 && (
                 <div style={{ marginTop: '28px', textAlign: 'left' }}>
@@ -474,15 +516,23 @@ export default function App() {
             </div>
           </div>
         ) : (
-          <div style={{ flex: 1, position: 'relative', display: 'flex', overflow: 'hidden' }}>
-            {sessions.map(session => (
-              <TerminalView
-                key={session.id}
-                session={session}
-                isActive={session.id === activeSessionId}
-                onStatusChange={handleStatusChange}
-              />
-            ))}
+          <div style={{ flex: 1, position: 'relative', display: 'flex', overflow: 'hidden', gap: splitView ? '4px' : 0, background: 'var(--border-color)' }}>
+            {sessions.map((session, idx) => {
+              const activeIdx = sessions.findIndex(s => s.id === activeSessionId);
+              const secondarySession = splitView && sessions.length >= 2
+                ? sessions[(activeIdx + 1) % sessions.length]
+                : null;
+              const isVisible = session.id === activeSessionId || (secondarySession && session.id === secondarySession.id);
+
+              return (
+                <TerminalView
+                  key={session.id}
+                  session={session}
+                  isActive={isVisible}
+                  onStatusChange={handleStatusChange}
+                />
+              );
+            })}
           </div>
         )}
       </div>
@@ -494,6 +544,7 @@ export default function App() {
         onSave={handleSaveServer}
         serverToEdit={serverToEdit}
         keys={keys}
+        allServers={servers}
         existingGroups={existingGroups}
         defaultGroup={defaultServerGroup}
         onOpenKeyVault={() => {
@@ -532,6 +583,23 @@ export default function App() {
         isOpen={isHistoryOpen}
         onClose={() => setIsHistoryOpen(false)}
         authFetch={authFetch}
+      />
+
+      <DockerModal
+        isOpen={Boolean(dockerTargetServer)}
+        onClose={() => setDockerTargetServer(null)}
+        server={dockerTargetServer}
+        authFetch={authFetch}
+        isAdmin={isAdmin}
+        onOpenContainerShell={(srv, container) => startSession(srv, false, { id: container.id, name: container.name })}
+      />
+
+      <SftpModal
+        isOpen={Boolean(sftpTargetServer)}
+        onClose={() => setSftpTargetServer(null)}
+        server={sftpTargetServer}
+        authFetch={authFetch}
+        isAdmin={isAdmin}
       />
     </div>
   );

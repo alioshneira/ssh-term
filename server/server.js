@@ -5,8 +5,11 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const { WebSocketServer, WebSocket } = require('ws');
 const { Client } = require('ssh2');
 const jwt = require('jsonwebtoken');
@@ -14,14 +17,57 @@ const jwt = require('jsonwebtoken');
 const storage = require('./storage');
 const ldap = require('./ldap');
 const rbac = require('./rbac');
+const sshExec = require('./sshExec');
 
 const PORT = process.env.PORT || 3001;
 const JWT_SECRET = process.env.JWT_SECRET || 'ssh-term-secret-key-fallback-2026';
+const SSH_IDLE_TIMEOUT_MS = Number(process.env.SSH_IDLE_TIMEOUT_MINUTES ?? 30) * 60 * 1000;
+
+// Lista de tokens JWT revocados en memoria (logout explícito)
+const revokedTokens = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [tok, exp] of revokedTokens.entries()) {
+    if (exp <= now) revokedTokens.delete(tok);
+  }
+}, 15 * 60 * 1000).unref();
+
+function isTokenRevoked(token) {
+  return revokedTokens.has(token);
+}
 
 const app = express();
 
-app.use(cors());
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginEmbedderPolicy: false
+}));
+
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map(o => o.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origen no permitido por CORS'));
+  },
+  credentials: true
+}));
+
 app.use(express.json({ limit: '10mb' }));
+
+// Rate limiter para login (protección contra fuerza bruta)
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: Number(process.env.LOGIN_MAX_ATTEMPTS || 15),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiados intentos de inicio de sesión. Intenta nuevamente en 15 minutos.' }
+});
 
 // Middleware de verificación de Token JWT
 function authMiddleware(req, res, next) {
@@ -38,9 +84,14 @@ function authMiddleware(req, res, next) {
     return res.status(401).json({ error: 'Acceso no autorizado: Token JWT requerido' });
   }
 
+  if (isTokenRevoked(token)) {
+    return res.status(401).json({ error: 'Sesión cerrada o token revocado' });
+  }
+
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
     req.user = decoded;
+    req.token = token;
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Token inválido o expirado' });
@@ -50,11 +101,12 @@ function authMiddleware(req, res, next) {
 // ----------------------------------------------------
 // RUTAS DE AUTENTICACIÓN LDAP Y APROBACIÓN DE USUARIOS
 // ----------------------------------------------------
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   const { username, password } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: 'Usuario y contraseña son requeridos' });
   }
+  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
 
   try {
     // 1. Validar credenciales con LDAP
@@ -156,8 +208,25 @@ app.post('/api/auth/login', async (req, res) => {
       pendingUsersCount: isGlobal ? storage.getPendingUsersCount() : 0
     });
   } catch (err) {
+    storage.appendAuditLog({
+      username: username || 'desconocido',
+      userDisplayName: username || 'desconocido',
+      serverId: null,
+      serverName: 'Portal WebSSH (Login)',
+      serverHost: 'Auth LDAP',
+      clientIp,
+      status: 'failed',
+      details: `Intento de login fallido: ${err.message}`
+    });
     res.status(401).json({ error: err.message });
   }
+});
+
+app.post('/api/auth/logout', authMiddleware, (req, res) => {
+  if (req.token && req.user && req.user.exp) {
+    revokedTokens.set(req.token, req.user.exp * 1000);
+  }
+  res.json({ success: true });
 });
 
 app.get('/api/auth/me', authMiddleware, (req, res) => {
@@ -215,6 +284,16 @@ app.get('/api/admin/servers', authMiddleware, rbac.requireAdmin, (req, res) => {
   res.json(storage.getServers());
 });
 
+app.get('/api/admin/known-hosts', authMiddleware, rbac.requireAdmin, (req, res) => {
+  res.json(storage.getKnownHosts());
+});
+
+app.delete('/api/admin/known-hosts', authMiddleware, rbac.requireAdmin, (req, res) => {
+  const { host, port = 22 } = req.body || req.query;
+  if (!host) return res.status(400).json({ error: 'Host requerido' });
+  res.json({ success: true, knownHosts: storage.deleteKnownHost(host, port) });
+});
+
 app.get('/api/admin/audit-logs', authMiddleware, rbac.requireAdmin, (req, res) => {
   res.json(storage.getAuditLogs(req.query));
 });
@@ -232,7 +311,7 @@ app.get('/api/servers', authMiddleware, (req, res) => {
   res.json(storage.getServersForUser(req.user));
 });
 
-app.post('/api/servers', authMiddleware, (req, res) => {
+app.post('/api/servers', authMiddleware, rbac.requireAdmin, (req, res) => {
   const server = req.body;
   if (!server.host || !server.username) {
     return res.status(400).json({ error: 'Host y usuario son requeridos' });
@@ -241,7 +320,7 @@ app.post('/api/servers', authMiddleware, (req, res) => {
   res.json({ success: true, servers: storage.getServersForUser(req.user) });
 });
 
-app.post('/api/servers/:id/duplicate', authMiddleware, (req, res) => {
+app.post('/api/servers/:id/duplicate', authMiddleware, rbac.requireAdmin, (req, res) => {
   try {
     storage.duplicateServer(req.params.id);
     res.json({ success: true, servers: storage.getServersForUser(req.user) });
@@ -250,7 +329,7 @@ app.post('/api/servers/:id/duplicate', authMiddleware, (req, res) => {
   }
 });
 
-app.delete('/api/servers/:id', authMiddleware, (req, res) => {
+app.delete('/api/servers/:id', authMiddleware, rbac.requireAdmin, (req, res) => {
   storage.deleteServer(req.params.id);
   res.json({ success: true, servers: storage.getServersForUser(req.user) });
 });
@@ -258,11 +337,11 @@ app.delete('/api/servers/:id', authMiddleware, (req, res) => {
 // ----------------------------------------------------
 // RUTAS DE KEY VAULT (LLAVES SSH)
 // ----------------------------------------------------
-app.get('/api/keys', authMiddleware, (req, res) => {
+app.get('/api/keys', authMiddleware, rbac.requireAdmin, (req, res) => {
   res.json(storage.getKeys());
 });
 
-app.post('/api/keys', authMiddleware, (req, res) => {
+app.post('/api/keys', authMiddleware, rbac.requireAdmin, (req, res) => {
   const keyData = req.body;
   if (!keyData.name) {
     return res.status(400).json({ error: 'El nombre de la llave es requerido' });
@@ -271,9 +350,335 @@ app.post('/api/keys', authMiddleware, (req, res) => {
   res.json({ success: true, keys: updatedList });
 });
 
-app.delete('/api/keys/:id', authMiddleware, (req, res) => {
+app.delete('/api/keys/:id', authMiddleware, rbac.requireAdmin, (req, res) => {
   const updatedList = storage.deleteKey(req.params.id);
   res.json({ success: true, keys: updatedList });
+});
+
+// ----------------------------------------------------
+// RUTAS DE ADMINISTRACIÓN DE CONTENEDORES DOCKER REMOTOS
+// ----------------------------------------------------
+app.get('/api/servers/:id/docker/containers', authMiddleware, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  try {
+    const result = await sshExec.execRemoteCommand(
+      serverId,
+      `docker ps -a --no-trunc --format '{{json .}}'`,
+      15000
+    );
+
+    if (result.code !== 0) {
+      return res.status(400).json({
+        error: result.stderr?.trim() || 'No se pudo ejecutar docker ps en el servidor remoto (verifica que Docker esté instalado y el usuario tenga permisos).'
+      });
+    }
+
+    const containers = sshExec.parseDockerPsOutput(result.stdout);
+    res.json({ containers });
+  } catch (err) {
+    res.status(500).json({ error: `Error consultando Docker: ${err.message}` });
+  }
+});
+
+app.get('/api/servers/:id/docker/containers/:containerId/logs', authMiddleware, async (req, res) => {
+  const { id: serverId, containerId } = req.params;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  try {
+    const safeId = sshExec.sanitizeContainerId(containerId);
+    const tail = Math.min(Math.max(Number(req.query.tail) || 200, 10), 1000);
+    const result = await sshExec.execRemoteCommand(
+      serverId,
+      `docker logs --tail ${tail} --timestamps ${safeId} 2>&1`,
+      15000
+    );
+
+    res.json({ logs: result.stdout || result.stderr || '' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/servers/:id/docker/containers/:containerId/action', authMiddleware, rbac.requireAdmin, async (req, res) => {
+  const { id: serverId, containerId } = req.params;
+  const { action } = req.body;
+  const allowedActions = ['start', 'stop', 'restart'];
+
+  if (!allowedActions.includes(action)) {
+    return res.status(400).json({ error: 'Acción inválida. Permitidas: start, stop, restart' });
+  }
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+  const srv = storage.getServerSecret(serverId);
+
+  try {
+    const safeId = sshExec.sanitizeContainerId(containerId);
+    const result = await sshExec.execRemoteCommand(serverId, `docker ${action} ${safeId}`, 20000);
+
+    storage.appendAuditLog({
+      username: req.user.username,
+      userDisplayName: req.user.displayName,
+      serverId,
+      serverName: srv ? srv.name : serverId,
+      serverHost: srv ? srv.host : 'N/A',
+      clientIp,
+      status: result.code === 0 ? 'success' : 'failed',
+      details: `Docker ${action} en contenedor ${safeId}${result.code !== 0 ? `: ${result.stderr}` : ''}`
+    });
+
+    if (result.code !== 0) {
+      return res.status(400).json({ error: result.stderr?.trim() || `Fallo al ejecutar docker ${action}` });
+    }
+
+    res.json({ success: true, message: `Contenedor ${safeId}: ${action} ejecutado` });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----------------------------------------------------
+// RUTAS DE EXPLORADOR SFTP
+// ----------------------------------------------------
+app.get('/api/servers/:id/sftp/list', authMiddleware, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const remotePath = req.query.path || '.';
+  let conn = null;
+  let jump = null;
+  try {
+    const opened = await sshExec.openSshConnection(serverId);
+    conn = opened.client;
+    jump = opened.jumpClient;
+
+    conn.sftp((err, sftp) => {
+      if (err) {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        return res.status(500).json({ error: err.message });
+      }
+
+      sftp.realpath(remotePath, (rpErr, resolvedPath) => {
+        const targetDir = rpErr ? remotePath : resolvedPath;
+        sftp.readdir(targetDir, (rdErr, list) => {
+          try { conn.end(); } catch {}
+          if (jump) try { jump.end(); } catch {}
+          if (rdErr) {
+            return res.status(400).json({ error: rdErr.message });
+          }
+
+          const entries = list.map(item => ({
+            name: item.filename,
+            size: item.attrs?.size || 0,
+            isDir: Boolean(item.attrs && (item.attrs.mode & 0o40000)),
+            modifyTime: item.attrs?.mtime ? new Date(item.attrs.mtime * 1000).toISOString() : null
+          })).sort((a, b) => {
+            if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+
+          res.json({ path: targetDir, entries });
+        });
+      });
+    });
+  } catch (err) {
+    if (conn) try { conn.end(); } catch {}
+    if (jump) try { jump.end(); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/servers/:id/sftp/download', authMiddleware, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const remotePath = req.query.path;
+  if (!remotePath) return res.status(400).json({ error: 'Ruta requerida' });
+
+  let conn = null;
+  let jump = null;
+  try {
+    const opened = await sshExec.openSshConnection(serverId);
+    conn = opened.client;
+    jump = opened.jumpClient;
+
+    conn.sftp((err, sftp) => {
+      if (err) {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        return res.status(500).json({ error: err.message });
+      }
+
+      const fileName = path.posix.basename(remotePath) || 'download';
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
+      const readStream = sftp.createReadStream(remotePath);
+      readStream.on('error', (sErr) => {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        if (!res.headersSent) res.status(400).json({ error: sErr.message });
+      });
+      readStream.on('close', () => {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+      });
+      readStream.pipe(res);
+    });
+  } catch (err) {
+    if (conn) try { conn.end(); } catch {}
+    if (jump) try { jump.end(); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/servers/:id/sftp/upload', authMiddleware, rbac.requireAdmin, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const { remotePath, contentBase64 } = req.body;
+  if (!remotePath || !contentBase64) {
+    return res.status(400).json({ error: 'remotePath y contentBase64 requeridos' });
+  }
+
+  let conn = null;
+  let jump = null;
+  try {
+    const opened = await sshExec.openSshConnection(serverId);
+    conn = opened.client;
+    jump = opened.jumpClient;
+    const buffer = Buffer.from(contentBase64, 'base64');
+
+    conn.sftp((err, sftp) => {
+      if (err) {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        return res.status(500).json({ error: err.message });
+      }
+
+      sftp.writeFile(remotePath, buffer, (wErr) => {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        if (wErr) return res.status(400).json({ error: wErr.message });
+
+        storage.appendAuditLog({
+          username: req.user.username,
+          userDisplayName: req.user.displayName,
+          serverId,
+          serverName: opened.secretServer.name,
+          serverHost: opened.secretServer.host,
+          clientIp: req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1',
+          status: 'success',
+          details: `SFTP subida: ${remotePath} (${buffer.length} bytes)`
+        });
+        res.json({ success: true });
+      });
+    });
+  } catch (err) {
+    if (conn) try { conn.end(); } catch {}
+    if (jump) try { jump.end(); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/servers/:id/sftp/rm', authMiddleware, rbac.requireAdmin, async (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado a este servidor' });
+  }
+
+  const remotePath = req.query.path || req.body?.path;
+  if (!remotePath) return res.status(400).json({ error: 'Ruta requerida' });
+
+  let conn = null;
+  let jump = null;
+  try {
+    const opened = await sshExec.openSshConnection(serverId);
+    conn = opened.client;
+    jump = opened.jumpClient;
+
+    conn.sftp((err, sftp) => {
+      if (err) {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        return res.status(500).json({ error: err.message });
+      }
+
+      sftp.unlink(remotePath, (uErr) => {
+        try { conn.end(); } catch {}
+        if (jump) try { jump.end(); } catch {}
+        if (uErr) return res.status(400).json({ error: uErr.message });
+        res.json({ success: true });
+      });
+    });
+  } catch (err) {
+    if (conn) try { conn.end(); } catch {}
+    if (jump) try { jump.end(); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ----------------------------------------------------
+// DESCARGA DE GRABACIÓN DE SESIÓN (.cast)
+// ----------------------------------------------------
+app.get('/api/admin/audit-logs/:id/recording', authMiddleware, rbac.requireAdmin, (req, res) => {
+  const { logs } = storage.getAuditLogs({ limit: 2000 });
+  const entry = logs.find(l => l.id === req.params.id);
+  if (!entry || !entry.recordingFile) {
+    return res.status(404).json({ error: 'Grabación no encontrada para esta sesión' });
+  }
+
+  const filePath = path.join(__dirname, '..', 'data', 'recordings', path.basename(entry.recordingFile));
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'Archivo de grabación no disponible en disco' });
+  }
+
+  res.type('application/x-asciicast').send(fs.readFileSync(filePath, 'utf-8'));
+});
+
+// ----------------------------------------------------
+// HEALTH CHECK TCP POR SERVIDOR
+// ----------------------------------------------------
+app.get('/api/servers/:id/ping', authMiddleware, (req, res) => {
+  const serverId = req.params.id;
+  if (!rbac.canAccessServer(req.user, serverId)) {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
+  const srv = storage.getServerSecret(serverId);
+  if (!srv) return res.status(404).json({ error: 'Servidor no encontrado' });
+
+  const net = require('net');
+  const start = Date.now();
+  const socket = new net.Socket();
+  socket.setTimeout(3000);
+
+  socket.on('connect', () => {
+    const latencyMs = Date.now() - start;
+    socket.destroy();
+    res.json({ online: true, latencyMs });
+  });
+  socket.on('timeout', () => {
+    socket.destroy();
+    res.json({ online: false, error: 'Timeout' });
+  });
+  socket.on('error', (err) => {
+    socket.destroy();
+    res.json({ online: false, error: err.message });
+  });
+  socket.connect(Number(srv.port) || 22, srv.host);
 });
 
 // ----------------------------------------------------
@@ -357,11 +762,43 @@ const wss = new WebSocketServer({ server, path: '/ws/ssh' });
 
 wss.on('connection', (ws, req) => {
   let sshClient = null;
+  let jumpClient = null;
   let sshStream = null;
   let isConnected = false;
   let authenticatedUser = null;
   let currentAuditLogId = null;
   let sessionStartTime = null;
+  let idleTimer = null;
+  let recordingStream = null;
+  let recordingFileName = null;
+
+  const finalizeSessionLog = () => {
+    if (recordingStream) {
+      try { recordingStream.end(); } catch {}
+      recordingStream = null;
+    }
+    if (sessionStartTime && currentAuditLogId) {
+      const duration = Math.round((Date.now() - sessionStartTime) / 1000);
+      storage.updateAuditLogDuration(currentAuditLogId, duration, recordingFileName);
+    }
+  };
+
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (SSH_IDLE_TIMEOUT_MS > 0 && isConnected) {
+      idleTimer = setTimeout(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'status',
+            status: 'closed',
+            message: `\r\n[Sesión cerrada automáticamente por inactividad (${Math.round(SSH_IDLE_TIMEOUT_MS / 60000)} min)]\r\n`
+          }));
+        }
+        if (sshStream) try { sshStream.end(); } catch (e) {}
+        if (sshClient) try { sshClient.end(); } catch (e) {}
+      }, SSH_IDLE_TIMEOUT_MS);
+    }
+  };
 
   const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
 
@@ -369,7 +806,7 @@ wss.on('connection', (ws, req) => {
   const parsedUrl = url.parse(req.url, true);
   const tokenFromQuery = parsedUrl.query.token;
 
-  if (tokenFromQuery) {
+  if (tokenFromQuery && !isTokenRevoked(tokenFromQuery)) {
     try {
       authenticatedUser = jwt.verify(tokenFromQuery, JWT_SECRET);
     } catch (e) {}
@@ -382,10 +819,10 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'init') {
         if (!authenticatedUser) {
           const token = msg.token || tokenFromQuery;
-          if (!token) {
+          if (!token || isTokenRevoked(token)) {
             ws.send(JSON.stringify({
               type: 'error',
-              message: 'Conexión rechazada: Token de sesión requerido.'
+              message: 'Conexión rechazada: Token de sesión inválido o revocado.'
             }));
             ws.close();
             return;
@@ -411,11 +848,15 @@ wss.on('connection', (ws, req) => {
         let privateKey = msg.privateKey;
         let passphrase = msg.passphrase;
         let keyId = msg.keyId;
+        let jumpServerId = msg.jumpServerId || null;
         let serverName = msg.name || `${username}@${host}`;
+
+        const userIsAdmin = rbac.isGlobalAdmin(authenticatedUser) ||
+          authenticatedUser.role === 'global_admin' ||
+          authenticatedUser.role === 'admin';
 
         // 1. Control de Acceso RBAC
         if (msg.serverId) {
-          // Verificar si el usuario tiene permiso para este servidor
           const hasAccess = rbac.canAccessServer(authenticatedUser, msg.serverId);
           if (!hasAccess) {
             storage.appendAuditLog({
@@ -446,14 +887,36 @@ wss.on('connection', (ws, req) => {
             password = secretServer.password;
             privateKey = secretServer.privateKey;
             passphrase = secretServer.passphrase;
+            jumpServerId = secretServer.jumpServerId || null;
             serverName = secretServer.name;
           }
-        } else if (authType === 'saved_key' && keyId) {
-          const secretKey = storage.getKeySecret(keyId);
-          if (secretKey) {
-            privateKey = secretKey.privateKey;
-            passphrase = secretKey.passphrase;
-            authType = 'key';
+        } else {
+          // Conexión rápida ad-hoc solo permitida a administradores para no eludir RBAC
+          if (!userIsAdmin) {
+            storage.appendAuditLog({
+              username: authenticatedUser.username,
+              userDisplayName: authenticatedUser.displayName,
+              serverId: null,
+              serverName: serverName,
+              serverHost: host || 'N/A',
+              clientIp,
+              status: 'rejected_by_rbac',
+              details: 'Conexión ad-hoc denegada a usuario estándar'
+            });
+            ws.send(JSON.stringify({
+              type: 'error',
+              message: 'Acceso denegado: Solo los administradores pueden usar Conexión Rápida ad-hoc.'
+            }));
+            ws.close();
+            return;
+          }
+          if (authType === 'saved_key' && keyId) {
+            const secretKey = storage.getKeySecret(keyId);
+            if (secretKey) {
+              privateKey = secretKey.privateKey;
+              passphrase = secretKey.passphrase;
+              authType = 'key';
+            }
           }
         }
 
@@ -483,7 +946,49 @@ wss.on('connection', (ws, req) => {
           username,
           readyTimeout: 25000,
           keepaliveInterval: 10000,
-          keepaliveCountMax: 3
+          keepaliveCountMax: 3,
+          hostVerifier: (keyHash) => {
+            const fingerprint = typeof keyHash === 'string'
+              ? keyHash
+              : `SHA256:${crypto.createHash('sha256').update(keyHash).digest('base64')}`;
+
+            const known = storage.getKnownHost(host, port);
+            if (!known) {
+              // TOFU: Trust On First Use
+              storage.saveKnownHost(host, port, fingerprint);
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  type: 'host_key_info',
+                  status: 'trusted_new',
+                  host,
+                  port,
+                  fingerprint
+                }));
+              }
+              return true;
+            }
+
+            if (known.fingerprint === fingerprint) {
+              return true;
+            }
+
+            if (msg.trustChangedHostKey === true && userIsAdmin) {
+              storage.saveKnownHost(host, port, fingerprint);
+              return true;
+            }
+
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: 'host_key_mismatch',
+                host,
+                port,
+                expectedFingerprint: known.fingerprint,
+                receivedFingerprint: fingerprint,
+                canOverride: userIsAdmin
+              }));
+            }
+            return false;
+          }
         };
 
         if (authType === 'password') {
@@ -498,31 +1003,65 @@ wss.on('connection', (ws, req) => {
         sshClient.on('ready', () => {
           isConnected = true;
           sessionStartTime = Date.now();
+          resetIdleTimer();
+
+          let dockerSafeId = null;
+          if (msg.dockerContainer && (msg.dockerContainer.id || msg.dockerContainer.name)) {
+            try {
+              dockerSafeId = sshExec.sanitizeContainerId(msg.dockerContainer.id || msg.dockerContainer.name);
+            } catch (sanErr) {
+              ws.send(JSON.stringify({ type: 'error', message: sanErr.message }));
+              sshClient.end();
+              return;
+            }
+          }
+
+          const containerLabel = msg.dockerContainer?.name || dockerSafeId;
 
           // Registrar en log de auditoría
           const logEntry = storage.appendAuditLog({
             username: authenticatedUser.username,
             userDisplayName: authenticatedUser.displayName,
             serverId: msg.serverId || null,
-            serverName: serverName,
+            serverName: dockerSafeId ? `${serverName} [🐳 ${containerLabel}]` : serverName,
             serverHost: host,
             clientIp,
             status: 'success',
-            details: 'Conexión SSH establecida con éxito'
+            details: dockerSafeId
+              ? `Shell interactivo en contenedor Docker: ${containerLabel}`
+              : 'Conexión SSH establecida con éxito'
           });
           currentAuditLogId = logEntry.id;
+
+          // Iniciar grabación asciinema v2 (.cast)
+          if (process.env.SESSION_RECORDING !== 'false') {
+            try {
+              const recDir = path.join(__dirname, '..', 'data', 'recordings');
+              if (!fs.existsSync(recDir)) fs.mkdirSync(recDir, { recursive: true });
+              recordingFileName = `${currentAuditLogId}.cast`;
+              recordingStream = fs.createWriteStream(path.join(recDir, recordingFileName), { encoding: 'utf-8' });
+              const header = {
+                version: 2,
+                width: Number(cols),
+                height: Number(rows),
+                timestamp: Math.floor(sessionStartTime / 1000),
+                title: serverName
+              };
+              recordingStream.write(JSON.stringify(header) + '\n');
+            } catch (recErr) {
+              console.error('[Recording Error]:', recErr.message);
+            }
+          }
 
           ws.send(JSON.stringify({
             type: 'status',
             status: 'connected',
-            message: '¡Conexión SSH autenticada con éxito!'
+            message: dockerSafeId
+              ? `¡Conectado al contenedor Docker '${containerLabel}'!`
+              : '¡Conexión SSH autenticada con éxito!'
           }));
 
-          sshClient.shell({
-            term,
-            cols: Number(cols),
-            rows: Number(rows)
-          }, (err, stream) => {
+          const onStreamOpened = (err, stream) => {
             if (err) {
               ws.send(JSON.stringify({
                 type: 'error',
@@ -535,19 +1074,23 @@ wss.on('connection', (ws, req) => {
             sshStream = stream;
 
             stream.on('data', (data) => {
+              resetIdleTimer();
+              const text = data.toString('utf-8');
+              if (recordingStream && sessionStartTime) {
+                const elapsed = Number(((Date.now() - sessionStartTime) / 1000).toFixed(4));
+                recordingStream.write(JSON.stringify([elapsed, 'o', text]) + '\n');
+              }
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                   type: 'data',
-                  data: data.toString('utf-8')
+                  data: text
                 }));
               }
             });
 
             stream.on('close', () => {
-              if (sessionStartTime && currentAuditLogId) {
-                const duration = Math.round((Date.now() - sessionStartTime) / 1000);
-                storage.updateAuditLogDuration(currentAuditLogId, duration);
-              }
+              if (idleTimer) clearTimeout(idleTimer);
+              finalizeSessionLog();
 
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
@@ -560,17 +1103,37 @@ wss.on('connection', (ws, req) => {
             });
 
             stream.stderr.on('data', (data) => {
+              resetIdleTimer();
+              const text = data.toString('utf-8');
+              if (recordingStream && sessionStartTime) {
+                const elapsed = Number(((Date.now() - sessionStartTime) / 1000).toFixed(4));
+                recordingStream.write(JSON.stringify([elapsed, 'o', text]) + '\n');
+              }
               if (ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                   type: 'data',
-                  data: data.toString('utf-8')
+                  data: text
                 }));
               }
             });
-          });
+          };
+
+          if (dockerSafeId) {
+            const dockerCmd = `docker exec -it ${dockerSafeId} /bin/sh -c "command -v bash >/dev/null 2>&1 && exec bash || exec sh"`;
+            sshClient.exec(dockerCmd, {
+              pty: { term, cols: Number(cols), rows: Number(rows) }
+            }, onStreamOpened);
+          } else {
+            sshClient.shell({
+              term,
+              cols: Number(cols),
+              rows: Number(rows)
+            }, onStreamOpened);
+          }
         });
 
         sshClient.on('error', (err) => {
+          if (idleTimer) clearTimeout(idleTimer);
           console.error(`[SSH Error ${host}]:`, err.message);
 
           storage.appendAuditLog({
@@ -594,9 +1157,10 @@ wss.on('connection', (ws, req) => {
 
         sshClient.on('close', () => {
           isConnected = false;
-          if (sessionStartTime && currentAuditLogId) {
-            const duration = Math.round((Date.now() - sessionStartTime) / 1000);
-            storage.updateAuditLogDuration(currentAuditLogId, duration);
+          if (idleTimer) clearTimeout(idleTimer);
+          finalizeSessionLog();
+          if (jumpClient) {
+            try { jumpClient.end(); } catch {}
           }
 
           if (ws.readyState === WebSocket.OPEN) {
@@ -609,7 +1173,31 @@ wss.on('connection', (ws, req) => {
         });
 
         try {
-          sshClient.connect(sshConfig);
+          if (jumpServerId) {
+            const jumpSecret = storage.getServerSecret(jumpServerId);
+            if (!jumpSecret) {
+              ws.send(JSON.stringify({ type: 'error', message: 'Servidor bastión (Jump Host) no encontrado.' }));
+              return;
+            }
+            jumpClient = new Client();
+            jumpClient.on('ready', () => {
+              jumpClient.forwardOut('127.0.0.1', 0, host, Number(port), (fwErr, stream) => {
+                if (fwErr) {
+                  ws.send(JSON.stringify({ type: 'error', message: `Error en túnel Jump Host: ${fwErr.message}` }));
+                  try { jumpClient.end(); } catch {}
+                  return;
+                }
+                sshConfig.sock = stream;
+                sshClient.connect(sshConfig);
+              });
+            });
+            jumpClient.on('error', (jErr) => {
+              ws.send(JSON.stringify({ type: 'error', message: `Error conectando al Jump Host: ${jErr.message}` }));
+            });
+            jumpClient.connect(sshExec.buildSshConfig(jumpSecret));
+          } else {
+            sshClient.connect(sshConfig);
+          }
         } catch (connErr) {
           ws.send(JSON.stringify({
             type: 'error',
@@ -617,6 +1205,7 @@ wss.on('connection', (ws, req) => {
           }));
         }
       } else if (msg.type === 'data') {
+        resetIdleTimer();
         if (sshStream && sshStream.writable) {
           sshStream.write(msg.data);
         }
@@ -633,15 +1222,16 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
-    if (sessionStartTime && currentAuditLogId) {
-      const duration = Math.round((Date.now() - sessionStartTime) / 1000);
-      storage.updateAuditLogDuration(currentAuditLogId, duration);
-    }
+    if (idleTimer) clearTimeout(idleTimer);
+    finalizeSessionLog();
     if (sshStream) {
       try { sshStream.end(); } catch (e) {}
     }
     if (sshClient) {
       try { sshClient.end(); } catch (e) {}
+    }
+    if (jumpClient) {
+      try { jumpClient.end(); } catch (e) {}
     }
   });
 

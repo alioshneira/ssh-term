@@ -7,6 +7,7 @@ export default function ServerModal({
   onSave,
   serverToEdit,
   keys = [],
+  allServers = [],
   existingGroups = [],
   defaultGroup = '',
   onOpenKeyVault
@@ -18,6 +19,7 @@ export default function ServerModal({
     username: '',
     authType: 'password', // 'password' | 'saved_key' | 'custom_key'
     keyId: '',
+    jumpServerId: '',
     password: '',
     privateKey: '',
     passphrase: '',
@@ -43,6 +45,7 @@ export default function ServerModal({
         port: serverToEdit.port || 22,
         authType: serverToEdit.authType || 'password',
         keyId: serverToEdit.keyId || '',
+        jumpServerId: serverToEdit.jumpServerId || '',
         group: initialGroup,
         tags: initialTags,
         password: '', // Por seguridad no se rellenan contraseñas en claro
@@ -57,6 +60,7 @@ export default function ServerModal({
         username: '',
         authType: keys.length > 0 ? 'saved_key' : 'password',
         keyId: keys.length > 0 ? keys[0].id : '',
+        jumpServerId: '',
         password: '',
         privateKey: '',
         passphrase: '',
@@ -289,6 +293,26 @@ export default function ServerModal({
                   <Plus size={14} /> Añadir
                 </button>
               </div>
+            </div>
+
+            {/* Servidor Bastión / Jump Host (Opcional) */}
+            <div className="form-group">
+              <label>Servidor Bastión / Jump Host (Opcional)</label>
+              <select
+                className="form-select"
+                name="jumpServerId"
+                value={formData.jumpServerId || ''}
+                onChange={handleChange}
+              >
+                <option value="">Conexión directa (sin bastión)</option>
+                {allServers
+                  .filter(s => !serverToEdit || s.id !== serverToEdit.id)
+                  .map(s => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.username}@{s.host})
+                    </option>
+                  ))}
+              </select>
             </div>
 
             {/* Método de Autenticación */}

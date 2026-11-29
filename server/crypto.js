@@ -11,7 +11,7 @@ let derivedKey = null;
 function getEncryptionKey() {
   if (derivedKey) return derivedKey;
 
-  let rawKey = process.env.APP_ENCRYPTION_KEY;
+  let rawKey = process.env.ENCRYPTION_MASTER_KEY || process.env.APP_ENCRYPTION_KEY;
 
   if (!rawKey) {
     if (fs.existsSync(KEY_FILE)) {

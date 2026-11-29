@@ -16,8 +16,11 @@ import {
   Laptop,
   Lock,
   UserCheck,
-  Folder
+  Folder,
+  Film,
+  Download
 } from 'lucide-react';
+import SessionPlayerModal from './SessionPlayerModal';
 
 export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers = [], onRefreshData }) {
   const [activeTab, setActiveTab] = useState('users'); // 'users' | 'groups' | 'audit'
@@ -27,6 +30,7 @@ export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(false);
   const [auditFilter, setAuditFilter] = useState({ username: '', status: '' });
+  const [selectedRecordingLog, setSelectedRecordingLog] = useState(null);
 
   // Estado para crear/editar grupo
   const [isEditingGroup, setIsEditingGroup] = useState(false);
@@ -618,27 +622,69 @@ export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers
           {/* TAB 3: REGISTRO DE AUDITORÍA */}
           {activeTab === 'audit' && (
             <div>
-              <div style={{ display: 'flex', gap: '10px', marginBottom: '14px' }}>
-                <input
-                  type="text"
-                  className="form-input"
-                  style={{ maxWidth: '240px' }}
-                  placeholder="Filtrar por usuario..."
-                  value={auditFilter.username}
-                  onChange={(e) => setAuditFilter({ ...auditFilter, username: e.target.value })}
-                />
-                <select
-                  className="form-select"
-                  style={{ maxWidth: '180px' }}
-                  value={auditFilter.status}
-                  onChange={(e) => setAuditFilter({ ...auditFilter, status: e.target.value })}
-                >
-                  <option value="">Todos los estados</option>
-                  <option value="success">Éxito / Conectado</option>
-                  <option value="failed">Fallo de Conexión</option>
-                  <option value="rejected_by_rbac">Bloqueado por RBAC</option>
-                  <option value="disconnected">Finalizado</option>
-                </select>
+              <div style={{ display: 'flex', gap: '10px', marginBottom: '14px', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    className="form-input"
+                    style={{ maxWidth: '240px' }}
+                    placeholder="Filtrar por usuario..."
+                    value={auditFilter.username}
+                    onChange={(e) => setAuditFilter({ ...auditFilter, username: e.target.value })}
+                  />
+                  <select
+                    className="form-select"
+                    style={{ maxWidth: '180px' }}
+                    value={auditFilter.status}
+                    onChange={(e) => setAuditFilter({ ...auditFilter, status: e.target.value })}
+                  >
+                    <option value="">Todos los estados</option>
+                    <option value="success">Éxito / Conectado</option>
+                    <option value="failed">Fallo de Conexión</option>
+                    <option value="rejected_by_rbac">Bloqueado por RBAC</option>
+                    <option value="disconnected">Finalizado</option>
+                  </select>
+                </div>
+
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      const headers = ['id', 'timestamp', 'username', 'serverName', 'serverHost', 'clientIp', 'status', 'durationSeconds', 'details'];
+                      const csvRows = [
+                        headers.join(','),
+                        ...auditLogs.map(l =>
+                          headers.map(h => `"${String(l[h] ?? '').replace(/"/g, '""')}"`).join(',')
+                        )
+                      ];
+                      const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `audit-logs-${new Date().toISOString().slice(0, 10)}.csv`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    title="Exportar registros a CSV"
+                  >
+                    <Download size={13} /> CSV
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      const blob = new Blob([JSON.stringify(auditLogs, null, 2)], { type: 'application/json' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `audit-logs-${new Date().toISOString().slice(0, 10)}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    title="Exportar registros a JSON"
+                  >
+                    <Download size={13} /> JSON
+                  </button>
+                </div>
               </div>
 
               <div className="table-responsive">
@@ -651,7 +697,7 @@ export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers
                       <th>IP Cliente</th>
                       <th>Resultado</th>
                       <th>Duración</th>
-                      <th>Detalles</th>
+                      <th>Detalles / Grabación</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -694,7 +740,17 @@ export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers
                               : '-'}
                           </td>
                           <td style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                            {log.details}
+                            <div>{log.details}</div>
+                            {log.recordingFile && (
+                              <button
+                                className="btn"
+                                style={{ padding: '2px 7px', fontSize: '10px', marginTop: '4px' }}
+                                onClick={() => setSelectedRecordingLog(log)}
+                                title="Reproducir grabación de terminal"
+                              >
+                                <Film size={11} color="var(--accent-purple)" /> Reproducir
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))
@@ -712,6 +768,13 @@ export default function AdminPanelModal({ isOpen, onClose, authFetch, allServers
           </button>
         </div>
       </div>
+
+      <SessionPlayerModal
+        isOpen={Boolean(selectedRecordingLog)}
+        onClose={() => setSelectedRecordingLog(null)}
+        logEntry={selectedRecordingLog}
+        authFetch={authFetch}
+      />
     </div>
   );
 }
