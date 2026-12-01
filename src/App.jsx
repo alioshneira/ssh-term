@@ -12,7 +12,10 @@ import {
   History,
   AlertTriangle,
   Play,
-  Columns2
+  Columns2,
+  Sun,
+  Moon,
+  Search
 } from 'lucide-react';
 import TerminalView from './components/TerminalView';
 import ServerSidebar from './components/ServerSidebar';
@@ -24,8 +27,10 @@ import AdminPanelModal from './components/AdminPanelModal';
 import UserHistoryModal from './components/UserHistoryModal';
 import DockerModal from './components/DockerModal';
 import SftpModal from './components/SftpModal';
+import CommandPaletteModal from './components/CommandPaletteModal';
 
 export default function App() {
+  const [uiTheme, setUiTheme] = useState(() => localStorage.getItem('ssh_term_ui_theme') || 'dark');
   const [token, setToken] = useState(() => localStorage.getItem('ssh_term_token'));
   const [currentUser, setCurrentUser] = useState(() => {
     try {
@@ -50,8 +55,27 @@ export default function App() {
   const [isKeyVaultOpen, setIsKeyVaultOpen] = useState(false);
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [dockerTargetServer, setDockerTargetServer] = useState(null);
   const [sftpTargetServer, setSftpTargetServer] = useState(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', uiTheme);
+    localStorage.setItem('ssh_term_ui_theme', uiTheme);
+  }, [uiTheme]);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (token) setIsCommandPaletteOpen(prev => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [token]);
+
+  const toggleUiTheme = () => setUiTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
 
   // Helper para peticiones con autorización JWT
   const authFetch = async (url, options = {}) => {
@@ -387,6 +411,23 @@ export default function App() {
           )}
 
           <button
+            className="btn"
+            onClick={() => setIsCommandPaletteOpen(true)}
+            title="Paleta de Comandos (Ctrl+K / Cmd+K)"
+          >
+            <Search size={14} />
+            <span className="kbd-shortcut">⌘K</span>
+          </button>
+
+          <button
+            className="btn btn-icon"
+            onClick={toggleUiTheme}
+            title={uiTheme === 'dark' ? 'Cambiar a Modo Claro' : 'Cambiar a Modo Oscuro'}
+          >
+            {uiTheme === 'dark' ? <Sun size={15} color="#f59e0b" /> : <Moon size={15} color="var(--accent-blue)" />}
+          </button>
+
+          <button
             className={`btn ${isSidebarOpen ? 'btn-primary' : ''}`}
             onClick={() => setIsSidebarOpen(prev => !prev)}
             title="Ver servidores guardados"
@@ -431,6 +472,7 @@ export default function App() {
           onOpenKeyVault={() => setIsKeyVaultOpen(true)}
           onOpenDocker={(srv) => setDockerTargetServer(srv)}
           onOpenSftp={(srv) => setSftpTargetServer(srv)}
+          onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
         />
 
         {sessions.length === 0 ? (
@@ -600,6 +642,24 @@ export default function App() {
         server={sftpTargetServer}
         authFetch={authFetch}
         isAdmin={isAdmin}
+      />
+
+      <CommandPaletteModal
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        servers={servers}
+        sessions={sessions}
+        isAdmin={isAdmin}
+        uiTheme={uiTheme}
+        onToggleTheme={toggleUiTheme}
+        onConnect={startSession}
+        onOpenDocker={(srv) => setDockerTargetServer(srv)}
+        onOpenSftp={(srv) => setSftpTargetServer(srv)}
+        onSelectSession={(id) => setActiveSessionId(id)}
+        onOpenAdmin={() => setIsAdminPanelOpen(true)}
+        onOpenHistory={() => setIsHistoryOpen(true)}
+        onOpenKeyVault={() => setIsKeyVaultOpen(true)}
+        onAddNewServer={() => handleAddNewServer()}
       />
     </div>
   );

@@ -132,6 +132,7 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showSnippets, setShowSnippets] = useState(false);
+  const [showAppearance, setShowAppearance] = useState(false);
 
   const connectSSH = (trustChangedHostKey = false) => {
     if (wsRef.current) {
@@ -353,35 +354,53 @@ export default function TerminalView({ session, onStatusChange, isActive }) {
           )}
         </div>
 
-        <div className="terminal-controls">
-          <select
-            className="form-select"
-            style={{ padding: '2px 8px', fontSize: '11px', height: '26px' }}
-            value={currentTheme}
-            onChange={(e) => setCurrentTheme(e.target.value)}
-            title="Seleccionar tema"
+        <div className="terminal-controls" style={{ position: 'relative' }}>
+          <button
+            className={`btn btn-icon ${showAppearance ? 'btn-primary' : ''}`}
+            onClick={() => setShowAppearance(prev => !prev)}
+            title="Apariencia de terminal (Tema y Fuente)"
           >
-            <option value="oneDark">Tema: One Dark</option>
-            <option value="dracula">Tema: Dracula</option>
-            <option value="tokyoNight">Tema: Tokyo Night</option>
-            <option value="monokai">Tema: Monokai</option>
-          </select>
+            <Palette size={14} />
+          </button>
 
-          <button
-            className="btn btn-icon"
-            onClick={() => setFontSize(prev => Math.max(10, prev - 1))}
-            title="Reducir fuente"
-          >
-            <ZoomOut size={14} />
-          </button>
-          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{fontSize}px</span>
-          <button
-            className="btn btn-icon"
-            onClick={() => setFontSize(prev => Math.min(24, prev + 1))}
-            title="Aumentar fuente"
-          >
-            <ZoomIn size={14} />
-          </button>
+          {showAppearance && (
+            <div className="appearance-popover">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 600 }}>Tema de terminal</span>
+                <select
+                  className="form-select"
+                  style={{ padding: '4px 8px', fontSize: '12px' }}
+                  value={currentTheme}
+                  onChange={(e) => setCurrentTheme(e.target.value)}
+                >
+                  <option value="oneDark">One Dark</option>
+                  <option value="dracula">Dracula</option>
+                  <option value="tokyoNight">Tokyo Night</option>
+                  <option value="monokai">Monokai</option>
+                </select>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 600 }}>Tamaño de fuente</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <button
+                    className="btn btn-icon"
+                    onClick={() => setFontSize(prev => Math.max(10, prev - 1))}
+                    title="Reducir fuente"
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  <span style={{ fontSize: '11px', color: 'var(--text-primary)', minWidth: '30px', textAlign: 'center' }}>{fontSize}px</span>
+                  <button
+                    className="btn btn-icon"
+                    onClick={() => setFontSize(prev => Math.min(24, prev + 1))}
+                    title="Aumentar fuente"
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <button
             className={`btn btn-icon ${showSearch ? 'btn-primary' : ''}`}

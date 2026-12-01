@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Server,
   Plus,
@@ -19,7 +19,8 @@ import {
   List,
   Box,
   HardDrive,
-  Activity
+  Activity,
+  MoreVertical
 } from 'lucide-react';
 
 export default function ServerSidebar({
@@ -36,13 +37,22 @@ export default function ServerSidebar({
   onDelete,
   onOpenKeyVault,
   onOpenDocker,
-  onOpenSftp
+  onOpenSftp,
+  onOpenCommandPalette
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTag, setSelectedTag] = useState(null);
   const [viewMode, setViewMode] = useState('grouped'); // 'grouped' | 'flat'
   const [collapsedGroups, setCollapsedGroups] = useState({});
   const [pingStatus, setPingStatus] = useState({}); // { [serverId]: { loading, online, latencyMs } }
+  const [openMenuServerId, setOpenMenuServerId] = useState(null);
+
+  useEffect(() => {
+    if (!openMenuServerId) return;
+    const closeMenu = () => setOpenMenuServerId(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, [openMenuServerId]);
 
   const handlePingServer = async (serverId) => {
     if (!authFetch) return;
@@ -163,62 +173,91 @@ export default function ServerSidebar({
       )}
 
       <div className="server-card-actions">
-        <div style={{ display: 'flex', gap: '4px' }}>
-          <button
-            className="btn btn-icon"
-            onClick={() => handlePingServer(server.id)}
-            title="Comprobar estado TCP (Ping)"
-          >
-            <Activity size={13} color={pingStatus[server.id]?.online ? 'var(--accent-color)' : 'var(--text-muted)'} />
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           <button
             className="btn btn-icon"
             onClick={() => onOpenDocker?.(server)}
             title="Contenedores Docker del servidor"
           >
-            <Box size={13} color="#38bdf8" />
+            <Box size={14} color="#38bdf8" />
           </button>
           <button
             className="btn btn-icon"
             onClick={() => onOpenSftp?.(server)}
             title="Explorador de archivos SFTP"
           >
-            <HardDrive size={13} color="var(--accent-color)" />
+            <HardDrive size={14} color="var(--accent-color)" />
           </button>
-          {isAdmin && (
-            <>
-              <button
-                className="btn btn-icon"
-                onClick={() => onDuplicate(server.id)}
-                title="Duplicar conexión"
-              >
-                <Copy size={13} color="var(--accent-blue)" />
-              </button>
-              <button
-                className="btn btn-icon"
-                onClick={() => onEdit(server)}
-                title="Editar servidor"
-              >
-                <Edit2 size={13} />
-              </button>
-              <button
-                className="btn btn-icon"
-                onClick={() => {
-                  if (confirm(`¿Eliminar ${server.name}?`)) {
-                    onDelete(server.id);
-                  }
-                }}
-                title="Eliminar servidor"
-              >
-                <Trash2 size={13} />
-              </button>
-            </>
-          )}
+
+          <div className="card-menu-wrapper">
+            <button
+              className="btn btn-icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenMenuServerId(prev => prev === server.id ? null : server.id);
+              }}
+              title="Más opciones"
+            >
+              <MoreVertical size={14} color="var(--text-secondary)" />
+            </button>
+
+            {openMenuServerId === server.id && (
+              <div className="card-menu-dropdown" onClick={(e) => e.stopPropagation()}>
+                <button
+                  className="card-menu-item"
+                  onClick={() => {
+                    setOpenMenuServerId(null);
+                    handlePingServer(server.id);
+                  }}
+                >
+                  <Activity size={13} color={pingStatus[server.id]?.online ? 'var(--accent-color)' : 'var(--accent-blue)'} />
+                  <span>Comprobar TCP (Ping)</span>
+                </button>
+
+                {isAdmin && (
+                  <>
+                    <button
+                      className="card-menu-item"
+                      onClick={() => {
+                        setOpenMenuServerId(null);
+                        onDuplicate(server.id);
+                      }}
+                    >
+                      <Copy size={13} color="var(--accent-blue)" />
+                      <span>Duplicar conexión</span>
+                    </button>
+                    <button
+                      className="card-menu-item"
+                      onClick={() => {
+                        setOpenMenuServerId(null);
+                        onEdit(server);
+                      }}
+                    >
+                      <Edit2 size={13} />
+                      <span>Editar servidor</span>
+                    </button>
+                    <button
+                      className="card-menu-item danger"
+                      onClick={() => {
+                        setOpenMenuServerId(null);
+                        if (confirm(`¿Eliminar ${server.name}?`)) {
+                          onDelete(server.id);
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      <span>Eliminar servidor</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         <button
           className="btn btn-success btn-icon"
-          style={{ padding: '5px 8px' }}
+          style={{ padding: '5px 10px' }}
           onClick={() => onConnect(server)}
           title="Conectar por SSH"
         >
@@ -254,13 +293,27 @@ export default function ServerSidebar({
       </div>
 
       <div className="sidebar-search">
-        <input
-          type="text"
-          className="search-input"
-          placeholder="Buscar por host, nombre, grupo, tag..."
-          value={searchTerm}
-          onChange={(e) => setSearchTerm(e.target.value)}
-        />
+        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+          <input
+            type="text"
+            className="search-input"
+            style={{ paddingRight: '46px' }}
+            placeholder="Filtrar servidores..."
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+          />
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className="kbd-shortcut"
+              style={{ position: 'absolute', right: '8px', cursor: 'pointer' }}
+              onClick={onOpenCommandPalette}
+              title="Abrir paleta de comandos (Ctrl+K)"
+            >
+              ⌘K
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Controles de vista: Vista por Grupos / Vista Plana */}
