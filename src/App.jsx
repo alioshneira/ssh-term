@@ -28,6 +28,7 @@ import UserHistoryModal from './components/UserHistoryModal';
 import DockerModal from './components/DockerModal';
 import SftpModal from './components/SftpModal';
 import CommandPaletteModal from './components/CommandPaletteModal';
+import ImportServersModal from './components/ImportServersModal';
 
 export default function App() {
   const [uiTheme, setUiTheme] = useState(() => localStorage.getItem('ssh_term_ui_theme') || 'dark');
@@ -56,6 +57,7 @@ export default function App() {
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [dockerTargetServer, setDockerTargetServer] = useState(null);
   const [sftpTargetServer, setSftpTargetServer] = useState(null);
 
@@ -473,6 +475,7 @@ export default function App() {
           onOpenDocker={(srv) => setDockerTargetServer(srv)}
           onOpenSftp={(srv) => setSftpTargetServer(srv)}
           onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+          onOpenImport={() => setIsImportModalOpen(true)}
         />
 
         {sessions.length === 0 ? (
@@ -660,6 +663,15 @@ export default function App() {
         onOpenHistory={() => setIsHistoryOpen(true)}
         onOpenKeyVault={() => setIsKeyVaultOpen(true)}
         onAddNewServer={() => handleAddNewServer()}
+      />
+
+      <ImportServersModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        authFetch={authFetch}
+        keys={keys}
+        existingGroups={existingGroups}
+        onImported={(updatedServers) => setServers(updatedServers)}
       />
     </div>
   );

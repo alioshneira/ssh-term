@@ -320,6 +320,67 @@ app.post('/api/servers', authMiddleware, rbac.requireAdmin, (req, res) => {
   res.json({ success: true, servers: storage.getServersForUser(req.user) });
 });
 
+app.post('/api/servers/import', authMiddleware, rbac.requireAdmin, (req, res) => {
+  const { servers: list, defaultGroup = 'General', defaultAuthType = 'password', defaultKeyId = '' } = req.body || {};
+  if (!Array.isArray(list) || list.length === 0) {
+    return res.status(400).json({ error: 'Debes proporcionar al menos un servidor válido para importar.' });
+  }
+
+  let importedCount = 0;
+  const skipped = [];
+
+  for (const item of list) {
+    const host = (item.host || '').trim();
+    const username = (item.username || '').trim();
+    if (!host || !username) {
+      skipped.push(item.name || host || 'sin-datos');
+      continue;
+    }
+
+    const groupName = (item.group || defaultGroup || 'General').trim();
+    const rawTags = Array.isArray(item.tags)
+      ? item.tags
+      : (typeof item.tags === 'string' && item.tags.trim()
+        ? item.tags.split(/[;|,]/).map(t => t.trim()).filter(Boolean)
+        : [groupName]);
+
+    const authType = item.authType || (item.password ? 'password' : defaultAuthType);
+
+    storage.addOrUpdateServer({
+      id: `srv-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
+      name: (item.name || host).trim(),
+      host,
+      port: Number(item.port) || 22,
+      username,
+      authType,
+      keyId: authType === 'saved_key' ? (item.keyId || defaultKeyId || null) : null,
+      password: item.password || undefined,
+      group: groupName,
+      tags: rawTags.length > 0 ? rawTags : [groupName],
+      description: (item.description || '').trim()
+    });
+    importedCount += 1;
+  }
+
+  storage.appendAuditLog({
+    username: req.user.username,
+    userDisplayName: req.user.displayName,
+    serverId: null,
+    serverName: `Importación masiva (${importedCount} servidores)`,
+    serverHost: 'Inventario',
+    clientIp: req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1',
+    status: 'success',
+    details: `Importados ${importedCount} servidores${skipped.length ? ` (omitidos: ${skipped.length})` : ''}`
+  });
+
+  res.json({
+    success: true,
+    importedCount,
+    skippedCount: skipped.length,
+    servers: storage.getServersForUser(req.user)
+  });
+});
+
 app.post('/api/servers/:id/duplicate', authMiddleware, rbac.requireAdmin, (req, res) => {
   try {
     storage.duplicateServer(req.params.id);

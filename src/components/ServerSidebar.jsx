@@ -20,7 +20,8 @@ import {
   Box,
   HardDrive,
   Activity,
-  MoreVertical
+  MoreVertical,
+  Upload
 } from 'lucide-react';
 
 export default function ServerSidebar({
@@ -38,7 +39,8 @@ export default function ServerSidebar({
   onOpenKeyVault,
   onOpenDocker,
   onOpenSftp,
-  onOpenCommandPalette
+  onOpenCommandPalette,
+  onOpenImport
 }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTag, setSelectedTag] = useState(null);
@@ -278,6 +280,9 @@ export default function ServerSidebar({
         <div style={{ display: 'flex', gap: '4px' }}>
           {isAdmin && (
             <>
+              <button className="btn btn-icon" onClick={onOpenImport} title="Importar servidores (CSV / JSON / SSH Config)">
+                <Upload size={15} color="var(--accent-blue)" />
+              </button>
               <button className="btn btn-icon" onClick={onOpenKeyVault} title="Gestor de Llaves SSH (Key Vault)">
                 <Key size={15} color="var(--accent-purple)" />
               </button>
